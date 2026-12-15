@@ -2,6 +2,50 @@ import { NextRequest, NextResponse } from "next/server";
 import { demoTranslate } from "@/lib/translator";
 import { DOMAINS, type Domain, type Verbosity } from "@/lib/types";
 
+// Basic in-memory rate limiter
+const requestCounts = new Map<
+  string,
+  { count: number; resetTime: number }
+>();
+
+const RATE_LIMIT = 10;
+const WINDOW_MS = 60 * 1000;
+
+function checkRateLimit(ip: string) {
+  const now = Date.now();
+
+  const existing = requestCounts.get(ip);
+
+  // First request or expired time window
+  if (!existing || now > existing.resetTime) {
+    requestCounts.set(ip, {
+      count: 1,
+      resetTime: now + WINDOW_MS
+    });
+
+    return {
+      allowed: true,
+      remaining: RATE_LIMIT - 1
+    };
+  }
+
+  // Limit exceeded
+  if (existing.count >= RATE_LIMIT) {
+    return {
+      allowed: false,
+      remaining: 0,
+      resetTime: existing.resetTime
+    };
+  }
+
+  existing.count++;
+
+  return {
+    allowed: true,
+    remaining: RATE_LIMIT - existing.count
+  };
+}
+
 const SYSTEM_PROMPT = `
 You are an expert linguistic obfuscator.
 
@@ -144,6 +188,29 @@ async function callProvider(
 export async function POST(request: NextRequest) {
 
   try {
+    const forwardedFor = request.headers.get("x-forwarded-for");
+
+const ip = forwardedFor
+  ? forwardedFor.split(",")[0].trim()
+  : "unknown";
+
+const rateLimit = checkRateLimit(ip);
+
+if (!rateLimit.allowed) {
+  return NextResponse.json(
+    {
+      error: "Too many requests. Please try again in a minute."
+    },
+    {
+      status: 429,
+      headers: {
+        "Retry-After": String(
+          Math.ceil((rateLimit.resetTime! - Date.now()) / 1000)
+        )
+      }
+    }
+  );
+}
 
     const body: unknown = await request.json();
 
