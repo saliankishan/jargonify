@@ -2,52 +2,285 @@ import { NextRequest, NextResponse } from "next/server";
 import { demoTranslate } from "@/lib/translator";
 import { DOMAINS, type Domain, type Verbosity } from "@/lib/types";
 
-const SYSTEM_PROMPT = `You are an expert linguistic obfuscator. Rewrite the user's input sentence into a single, grammatically sound, overly long, hyper-technical statement matching the requested domain and verbosity level. Replace simple verbs and nouns with multi-syllabic technical processes, systems terminology, and passive/formal phrasing while strictly preserving the original core meaning. Output ONLY the translated text.`;
+const SYSTEM_PROMPT = `
+You are an expert linguistic obfuscator.
+
+Rewrite the user's input into a grammatically sound,
+overly complex, hyper-technical statement.
+
+Match the requested domain and verbosity level.
+
+Replace simple verbs and nouns with technical processes,
+specialized terminology, and formal phrasing.
+
+Strictly preserve the original meaning.
+
+Output ONLY the translated text.
+`;
+
+type Provider = {
+  name: string;
+  endpoint: string;
+  apiKey: string;
+  model: string;
+};
+
+async function callProvider(
+  provider: Provider,
+  input: string,
+  domain: Domain,
+  verbosity: Verbosity
+): Promise<string> {
+
+  const levelNames = {
+    1: "Professional",
+    2: "Over-engineered",
+    3: "Maximum absurdity"
+  };
+
+  let lastError = "Unknown provider error";
+
+  // Initial attempt + 2 retries
+  for (let attempt = 0; attempt < 3; attempt++) {
+
+    try {
+      const response = await fetch(provider.endpoint, {
+        method: "POST",
+
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${provider.apiKey}`
+        },
+
+        body: JSON.stringify({
+          model: provider.model,
+          temperature: 0.85,
+
+          messages: [
+            {
+              role: "system",
+              content:
+                `${SYSTEM_PROMPT}\n` +
+                `Domain: ${domain}\n` +
+                `Verbosity: Level ${verbosity} (${levelNames[verbosity]}).`
+            },
+            {
+              role: "user",
+              content: input
+            }
+          ]
+        }),
+
+        signal: AbortSignal.timeout(30000)
+      });
+
+      if (!response.ok) {
+
+        const detail = await response.text();
+
+        lastError = `${response.status}: ${detail.slice(0, 400)}`;
+
+        console.error(
+          `${provider.name} error:`,
+          lastError
+        );
+
+        // Retry temporary errors only.
+        if (
+          [408, 429, 500, 502, 503, 504].includes(response.status)
+          && attempt < 2
+        ) {
+          await new Promise(resolve =>
+            setTimeout(resolve, 1000 * (attempt + 1))
+          );
+
+          continue;
+        }
+
+        throw new Error(lastError);
+      }
+
+      const data = await response.json();
+
+      const output = data?.choices?.[0]?.message?.content;
+
+      if (typeof output !== "string" || !output.trim()) {
+        throw new Error("Provider returned an empty response.");
+      }
+
+      return output.trim().replace(/^['"“”]|['"“”]$/g, "");
+
+    } catch (error) {
+
+      lastError =
+        error instanceof Error
+          ? error.message
+          : "Unknown error";
+
+      console.error(
+        `${provider.name} attempt ${attempt + 1}:`,
+        lastError
+      );
+
+      if (attempt < 2 && !lastError.includes("400:") &&
+          !lastError.includes("401:") &&
+          !lastError.includes("403:") &&
+          !lastError.includes("404:")) {
+
+        await new Promise(resolve =>
+          setTimeout(resolve, 1000 * (attempt + 1))
+        );
+
+        continue;
+      }
+
+      throw new Error(lastError);
+    }
+  }
+
+  throw new Error(lastError);
+}
 
 export async function POST(request: NextRequest) {
+
   try {
+
     const body: unknown = await request.json();
-    if (!body || typeof body !== "object") return NextResponse.json({ error: "Invalid request body." }, { status: 400 });
-    const { input, domain, verbosity } = body as Record<string, unknown>;
-    if (typeof input !== "string" || !input.trim()) return NextResponse.json({ error: "Enter a sentence to translate." }, { status: 400 });
-    if (input.length > 2000) return NextResponse.json({ error: "Input must be 2,000 characters or fewer." }, { status: 400 });
-    if (typeof domain !== "string" || !DOMAINS.some((item) => item.id === domain)) return NextResponse.json({ error: "Choose a valid domain." }, { status: 400 });
-    if (![1, 2, 3].includes(Number(verbosity))) return NextResponse.json({ error: "Choose a verbosity level from 1 to 3." }, { status: 400 });
+
+    if (!body || typeof body !== "object") {
+      return NextResponse.json(
+        { error: "Invalid request body." },
+        { status: 400 }
+      );
+    }
+
+    const { input, domain, verbosity } =
+      body as Record<string, unknown>;
+
+    if (typeof input !== "string" || !input.trim()) {
+      return NextResponse.json(
+        { error: "Enter a sentence to translate." },
+        { status: 400 }
+      );
+    }
+
+    if (input.length > 2000) {
+      return NextResponse.json(
+        { error: "Input must be 2,000 characters or fewer." },
+        { status: 400 }
+      );
+    }
+
+    if (
+      typeof domain !== "string" ||
+      !DOMAINS.some(item => item.id === domain)
+    ) {
+      return NextResponse.json(
+        { error: "Choose a valid domain." },
+        { status: 400 }
+      );
+    }
+
+    if (![1, 2, 3].includes(Number(verbosity))) {
+      return NextResponse.json(
+        { error: "Choose a verbosity level from 1 to 3." },
+        { status: 400 }
+      );
+    }
 
     const selectedDomain = domain as Domain;
     const selectedVerbosity = Number(verbosity) as Verbosity;
-    const apiKey = process.env.LLM_API_KEY;
-    if (!apiKey) {
-      return NextResponse.json({ output: demoTranslate(input, selectedDomain, selectedVerbosity), mode: "demo" });
+    const cleanInput = input.trim();
+
+    // Primary provider: Gemini
+    const geminiKey = process.env.LLM_API_KEY;
+
+    // Secondary provider: Groq
+    const groqKey = process.env.GROQ_API_KEY;
+
+    const providers: Provider[] = [];
+
+    if (geminiKey) {
+      providers.push({
+        name: "Gemini",
+        apiKey: geminiKey,
+        endpoint:
+          process.env.LLM_BASE_URL ||
+          "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        model: process.env.LLM_MODEL || "gemini-flash-latest"
+      });
     }
 
-    const endpoint = process.env.LLM_BASE_URL || "https://api.openai.com/v1/chat/completions";
-    const model = process.env.LLM_MODEL || "gpt-4o-mini";
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model,
-        temperature: 0.85,
-        messages: [
-          { role: "system", content: `${SYSTEM_PROMPT}\nDomain: ${selectedDomain}. Verbosity level: ${selectedVerbosity} (${["", "Professional", "Over-engineered", "Maximum absurdity"][selectedVerbosity]}).` },
-          { role: "user", content: input.trim() }
-        ]
-      }),
-      signal: AbortSignal.timeout(30000)
-    });
-    if (!response.ok) {
-      const detail = await response.text();
-      console.error("LLM provider error:", response.status, detail.slice(0, 500));
-      return NextResponse.json({ error: "The language model could not complete this translation. Check your provider configuration and try again." }, { status: 502 });
+    if (groqKey) {
+      providers.push({
+        name: "Groq",
+        apiKey: groqKey,
+        endpoint:
+          process.env.GROQ_BASE_URL ||
+          "https://api.groq.com/openai/v1/chat/completions",
+        model: process.env.GROQ_MODEL || ""
+      });
     }
-    const data = await response.json();
-    const output = data?.choices?.[0]?.message?.content;
-    if (typeof output !== "string" || !output.trim()) return NextResponse.json({ error: "The language model returned an empty response." }, { status: 502 });
-    return NextResponse.json({ output: output.trim().replace(/^['"“”]|['"“”]$/g, ""), mode: "ai" });
+
+    // Try AI providers in order.
+    for (const provider of providers) {
+
+      if (!provider.model) {
+        console.error(`${provider.name}: Model not configured.`);
+        continue;
+      }
+
+      try {
+
+        const output = await callProvider(
+          provider,
+          cleanInput,
+          selectedDomain,
+          selectedVerbosity
+        );
+
+        console.log(
+          `Translation successful using ${provider.name}`
+        );
+
+        return NextResponse.json({
+          output,
+          mode: "ai",
+          provider: provider.name
+        });
+
+      } catch (error) {
+
+        console.error(
+          `${provider.name} failed. Trying next provider.`,
+          error
+        );
+
+      }
+    }
+
+    // Final fallback: Local demo engine.
+    console.warn("Using Jargonify demo translation engine.");
+
+    return NextResponse.json({
+      output: demoTranslate(
+        cleanInput,
+        selectedDomain,
+        selectedVerbosity
+      ),
+      mode: "demo",
+      provider: "Demo Engine"
+    });
+
   } catch (error) {
+
     console.error("Translation route error:", error);
-    const message = error instanceof Error && error.name === "TimeoutError" ? "The translation request timed out. Please try again." : "Unable to process this request. Please try again.";
-    return NextResponse.json({ error: message }, { status: 500 });
+
+    return NextResponse.json(
+      {
+        error: "Unable to process this request. Please try again."
+      },
+      { status: 500 }
+    );
   }
 }
